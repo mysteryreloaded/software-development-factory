@@ -5,7 +5,7 @@
 
 import fs from 'node:fs';
 import * as workspace from './workspace.ts';
-import type { DeskBase, DeskTrim, OfficeProcesses } from './workspace.ts';
+import type { DeskBase, DeskTrim, OfficeProcesses, TmpCleared, TmpKeep } from './workspace.ts';
 
 export interface MachineProvider {
   /** Where the agent's worktree of a repository is: their sessions run there. */
@@ -18,6 +18,13 @@ export interface MachineProvider {
   release(machine: string, fullName: string, port: number): Promise<void>;
   /** Free disk space on an idle worktree (node_modules, build output); null when there's none or it's busy. */
   trimDesk(machine: string, fullName: string, stillIdle: () => boolean): Promise<DeskTrim | null>;
+  /**
+   * Take what finished sessions left out of the machine's temp folder, except what `keep` names; quick, as the deleting
+   * is emptyTrash's. `free` is asked before each step: false once a session uses the machine. Null when it isn't free.
+   */
+  clearTmp(machine: string, keep: () => TmpKeep, free: () => boolean): Promise<TmpCleared | null>;
+  /** Delete what clearTmp took out, while sessions run or not; bytes freed, and left because they were locked. */
+  emptyTrash(machine: string): Promise<{ freed: number; left: number }>;
   /** Delete finished swarm/qa branches in the agent's clone that nothing in `keep` names; returns how many went. */
   sweep(machine: string, fullName: string, keep: string[]): Promise<number>;
   /** Remove the machine; work on no remote branch is saved to leftovers first. removed: false while it's in use. */
@@ -41,6 +48,8 @@ export function localMachines(keep: () => OfficeProcesses): MachineProvider {
     },
     release: (machine, fullName, port) => workspace.releaseMachine(machine, fullName, port, keep()),
     trimDesk: (machine, fullName, stillIdle) => workspace.trimMachineDesk(machine, fullName, stillIdle),
+    clearTmp: (machine, keepFiles, free) => workspace.clearMachineTmp(machine, keepFiles, free),
+    emptyTrash: (machine) => workspace.emptyMachineTrash(machine),
     sweep: (machine, fullName, keepBranches) => workspace.sweepMachine(machine, fullName, keepBranches),
     remove: (machine) => workspace.removeMachine(machine),
     list: () => workspace.listMachines(),

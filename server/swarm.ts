@@ -34,12 +34,12 @@ import { QA_RESUME_PROMPT, qaRetry } from './qaRetry.ts';
 import { drainDecision, lastUpdateMessage, POSTPONE_MS, type DrainInput, type LastUpdate } from './officeUpdate.ts';
 import { cliAtLimit, clampPacingSessions, DEFAULT_PACING_SESSIONS, limitExempt, mayStart, PACING_MS, pacingMessage, resumeRefusal, sessionCli, usageLabel, usageView, usesClaude, waived, warningView, type UsageWarning, type Waiver, type WorkKind } from './pacing.ts';
 import { emptyHistory, loadHistory, opsView, recordChecks, recordCost, recordMerges, recordQa, type OpsFloorState, type OpsHistory } from './metrics.ts';
-import { clampTrimIdleMin, DEFAULT_TRIM_IDLE_MIN, desksToTrim, formatBytes, freedMessage, idleSince, TRIM_SWEEP_MS } from './deskTrim.ts';
+import { ATTACHMENT_KEEP_MS, clampTrimIdleMin, DEFAULT_TRIM_IDLE_MIN, desksToTrim, formatBytes, freedMessage, idleSince, sessionsToKeep, TMP_MESSAGE_BYTES, TMP_SETTLE_MS, TRIM_SWEEP_MS } from './deskTrim.ts';
 import { CLIS, clampSessionLimits, cliLabel, cliRuns, isCli, isKnownCli, migrateSessionLimits, resumeChoice } from './clis.ts';
 import { mergeSecrets, readSecrets } from './secrets.ts';
 import { slugifyProviderId, uniqueProviderId, validateCreate as validateProviderCreate, validateUpdate as validateProviderUpdate, validBaseUrl, type ProviderInput } from './providers.ts';
 import { machineName } from './machines.ts';
-import { MACHINES_DIR, machineTmp, type DeskTrim } from './workspace.ts';
+import { MACHINES_DIR, machineTmp, type DeskTrim, type TmpKeep } from './workspace.ts';
 import { envSecrets, Journal } from './journal.ts';
 import { sampleDay, seeded } from './journalSample.ts';
 import { addTenure, apply as applyLedger, buy as buyDecor, emptyLedger, grant as grantCoins, loadLedger, place as placeDecor, progressView, type CommandResult, type Effects, type LedgerEvent, type LedgerState } from './ledger.ts';
@@ -161,6 +161,7 @@ interface PersistedAgent {
   turns: number;
   sessionId: string | null;
   sessionCli: CliId | null; // the CLI whose session sessionId is: only it can resume it
+  tmpSession?: string | null; // the last session that ran on their machine: what lies loose in its temp folder is its
   lastError: string | null;
   logTail: LogLine[];
 }
@@ -170,6 +171,7 @@ interface QaRecord extends Omit<QaView, 'ceoLooking' | 'ceoReview'> {
   issueNumber: number | null;
   devSessionId: string | null; // the dev's session, resumed to fix QA findings
   devSessionCli: CliId | null; // the CLI that made it: only that CLI can resume it
+  devSessionAt?: number; // when devSessionId was last set: its temp files stay a while from then
   fixInstructions: string | null;
   sessionFailures: number;
   testedSha: string | null; // the head commit QA is testing
@@ -787,6 +789,7 @@ export class Swarm {
       })
       .catch((err) => {
         console.warn('could not reconnect to the terminal keeper', err);
+        this.keeperLost = true;
         return [];
       });
     for (const r of this.state.repos) this.repoRt.set(r.id, { issues: [], pulls: [], lastSync: null, syncing: false, cloneStatus: 'pending', lastMergedAt: null, folderSync: null, merging: false, closedIssues: new Map(), closedPulls: new Map(), openAt: new Map(), neverStarted: new Map(), actionsBilling: false });
@@ -837,6 +840,7 @@ export class Swarm {
     void pruneQaShots(QA_SHOTS_DIR, new Set(this.state.qa.map((q) => `${q.repoId}#${q.prNumber}`)));
     void pruneUploads(UPLOADS_DIR);
     this.finishRestart(restart);
+    void this.trimIdleDesks(); // temp files from before the restart, now that whoever resumes has
     // A PR the restart left in "testing" with nobody on it: test it again (the result, if any, was lost).
     for (const rec of orphanedQa(this.state.qa, this.state.agents, BUSY)) this.setQa(rec, { status: 'queued', qaAgentId: null });
     if (this.state.prLimits < PR_LIMITS_VERSION) this.catchUpPrs();
@@ -1214,6 +1218,7 @@ export class Swarm {
   private setQa(rec: QaRecord, patch: Partial<QaRecord>) {
     const told = rec.status === 'needs-human' && rec.escalated;
     Object.assign(rec, patch, { updatedAt: Date.now() });
+    if (patch.devSessionId) rec.devSessionAt = Date.now();
     if (!this.state.qa.includes(rec)) return; // it left QA (its PR closed) while a session on it was still wrapping up
     if (rec.status !== 'needs-human') rec.escalated = false;
     else this.ledger({ kind: 'needs-human', repoId: rec.repoId, pr: rec.prNumber });
@@ -2568,6 +2573,7 @@ export class Swarm {
       this.deskAlerts.delete(a.id);
       if (job) this.prepStrikes.delete(prepKey(repo.id, job.rec.prNumber, job.task));
       if (a.status !== 'preparing') return this.abandoned(a); // stopped or fired while preparing, or its issue or PR closed
+      await this.clearTmp(a); // an agent who goes from task to task has no other moment without a session
       // Outside the repo's git lock, so other desks keep checking out meanwhile. A failed install never fails the task.
       const outcome = await this.installDeps(a, cwd);
       const installer = await deskInstaller(cwd);
@@ -2758,6 +2764,7 @@ export class Swarm {
         sessionId: (id) => {
           a.sessionId = id;
           a.sessionCli = id ? (how.cli ?? 'claude') : null;
+          if (id) a.tmpSession = id;
         },
         browserUrl: (url) => {
           rt.browserUrl = url;
@@ -2805,6 +2812,7 @@ export class Swarm {
 
     this.emitAgent(a);
     this.save();
+    setTimeout(() => void this.clearTmp(a), TMP_SETTLE_MS);
     this.applyTeamChanges();
     void this.syncRepo(repo.id);
     setTimeout(() => this.schedule(), 500);
@@ -2902,6 +2910,7 @@ export class Swarm {
         updatedAt: Date.now(),
         issueNumber,
         devSessionId: dev && dev.prNumber === prNumber ? dev.sessionId : null,
+        devSessionAt: Date.now(),
         devSessionCli: dev && dev.prNumber === prNumber ? dev.sessionCli : null,
         fixInstructions: null,
         sessionFailures: 0,
@@ -4665,15 +4674,56 @@ export class Swarm {
     return !rt || !this.state.agents.includes(a) || BUSY.includes(a.status) || !!rt.session || !!rt.terminal?.live;
   }
 
+  private keeperLost = false; // CLIs from before a restart may run unseen: no temp folder is emptied until the next one
+  private tmpFreed = new Map<string, number>(); // agent → bytes of temp files freed since the phone last said so
+  private tmpDeletes: Promise<void> = Promise.resolve(); // one machine at a time, so the disk stays usable
+
+  /** No session or CLI runs on an agent's machine. A task being prepared counts as free: its session hasn't started. */
+  private tmpFree(a: PersistedAgent) {
+    const rt = this.agentRt.get(a.id);
+    return !!rt && !this.keeperLost && this.state.agents.includes(a) && a.status !== 'working' && !rt.session && !rt.terminal?.live;
+  }
+
+  private tmpKeep(a: PersistedAgent): TmpKeep {
+    const work = this.workOf(a);
+    const recs = this.state.qa.filter((q) => q.repoId === a.repoId).map((q) => ({ status: q.status, devSessionId: q.devSessionId, devSessionAt: q.devSessionAt ?? q.updatedAt }));
+    const sessions = sessionsToKeep({ ...a, over: work === 'closed' || work === 'merged' }, recs, Date.now(), this.bootAt);
+    const last = a.tmpSession ?? a.sessionId;
+    return { sessions, loose: !!last && sessions.includes(last), attachmentsSince: Date.now() - ATTACHMENT_KEEP_MS };
+  }
+
+  /**
+   * Empty an agent's temp folder of what finished sessions left (#126): as a session ends, before the next one starts
+   * and at every sweep. Settles once the files are out of the way; `deleted` once they are gone too. Never throws.
+   */
+  private async clearTmp(a: PersistedAgent): Promise<{ deleted: Promise<void> }> {
+    const machine = a.machine;
+    if (!machine) return { deleted: Promise.resolve() };
+    const warn = (err: unknown) => void console.warn(`could not empty ${a.name}'s temp folder:`, oneLine(err));
+    const cleared = await this.backend.machines.clearTmp(machine, () => this.tmpKeep(a), () => this.tmpFree(a)).catch(warn);
+    this.tmpDeletes = this.tmpDeletes
+      .then(async () => {
+        const r = await this.backend.machines.emptyTrash(machine);
+        if (!r.freed) return;
+        this.tmpFreed.set(a.id, (this.tmpFreed.get(a.id) ?? 0) + r.freed);
+        const locked = [...(cleared?.skipped ?? []), ...(r.left ? [`${formatBytes(r.left)} in the trash`] : [])];
+        console.log(`emptied ${a.name}'s temp folder: freed ${formatBytes(r.freed)}${locked.length ? `; still locked: ${locked.join(', ')}` : ''}`);
+      })
+      .catch(warn);
+    return { deleted: this.tmpDeletes };
+  }
+
   /**
    * Free disk space on desks idle longer than settings.trimIdleDesksMin: every agent's desk, and each floor's preview
-   * worktree while no preview runs. One desk at a time, once per idle stretch; one phone message per sweep that freed anything.
+   * worktree while no preview runs. One desk at a time, once per idle stretch. Temp files finished sessions left go
+   * whatever the setting says: nothing needs them again. One phone message per sweep that freed desks, or enough temp files.
    */
   private async trimIdleDesks() {
-    const min = this.state.settings.trimIdleDesksMin;
-    if (!min || this.trimming) return;
+    if (this.trimming) return;
     this.trimming = true;
     try {
+      for (const a of [...this.state.agents]) await (await this.clearTmp(a)).deleted;
+      const min = this.state.settings.trimIdleDesksMin;
       const now = Date.now();
       type Desk = { key: string; name: string; endedAt: number | null; busy: () => boolean; trim: (stillIdle: () => boolean) => Promise<DeskTrim | null> };
       const desks: Desk[] = [];
@@ -4698,7 +4748,7 @@ export class Swarm {
       });
       const due = new Set(desksToTrim(seen, min, now));
       let freed = 0;
-      let count = 0;
+      const from = new Set<string>();
       for (const d of desks.filter((x) => due.has(x.key))) {
         // Asked again inside the repo lock: a task that started since is never pulled out from under its agent.
         const result = await d.trim(() => !d.busy()).catch((err) => {
@@ -4710,11 +4760,15 @@ export class Swarm {
         if (!result?.skipped.length) this.deskWatch.get(d.key)!.trimmedAt = Date.now();
         if (!result?.freed) continue;
         freed += result.freed;
-        count++;
+        from.add(d.key);
         const locked = result.skipped.length ? `; still locked: ${result.skipped.join(', ')}` : '';
         console.log(`trimmed ${d.name}: freed ${formatBytes(result.freed)} (${result.removed.join(', ')})${locked}`);
       }
-      if (count) this.postMessage('office', freedMessage(freed, count));
+      const tmp = [...this.tmpFreed.values()].reduce((n, b) => n + b, 0);
+      if (!from.size && tmp < TMP_MESSAGE_BYTES) return;
+      for (const id of this.tmpFreed.keys()) from.add(id);
+      this.tmpFreed.clear();
+      this.postMessage('office', freedMessage(freed + tmp, from.size, tmp));
     } finally {
       this.trimming = false;
     }
