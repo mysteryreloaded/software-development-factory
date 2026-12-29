@@ -341,9 +341,31 @@ export async function commentPull(fullName: string, number: number, body: string
 /** The CEO has no shell, so the office reads the PR's diff itself; longer diffs are cut here. */
 export const MAX_PR_DIFF = 400_000;
 
-/** The PR's diff as `gh pr diff` prints it, capped at MAX_PR_DIFF (a cut diff is exactly that long). */
+/**
+ * A git diff ready for the review: each picture or other binary file keeps its header (which names it) and one line
+ * saying whether it was added, changed or deleted, never its contents; then the cap (a cut diff is exactly that long).
+ */
+export function reviewDiff(diff: string): string {
+  const out: string[] = [];
+  let change = 'changed';
+  let inPatch = false; // inside a "GIT binary patch", which runs to the next file
+  // A file's own lines start with +, - or a space, so none of these can match one.
+  for (const line of diff.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      change = 'changed';
+      inPatch = false;
+    } else if (inPatch) continue;
+    else if (line.startsWith('new file mode ')) change = 'added';
+    else if (line.startsWith('deleted file mode ')) change = 'deleted';
+    inPatch = line === 'GIT binary patch';
+    out.push(inPatch || /^Binary files .* differ$/.test(line) ? `Binary file ${change} (contents not shown)` : line);
+  }
+  return out.join('\n').slice(0, MAX_PR_DIFF);
+}
+
+/** The PR's diff as `gh pr diff` prints it, through reviewDiff. GitHub refuses one of more than 300 files (HTTP 406): see workspace.ts localPrDiff. */
 export async function prDiff(fullName: string, number: number): Promise<string> {
-  return (await gh(['pr', 'diff', String(number), '-R', fullName], { timeoutMs: 120_000 })).slice(0, MAX_PR_DIFF);
+  return reviewDiff(await gh(['pr', 'diff', String(number), '-R', fullName], { timeoutMs: 120_000 }));
 }
 
 // QA screenshots live on an orphan branch so evidence never lands in the default branch when a PR is merged.

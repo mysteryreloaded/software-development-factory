@@ -345,6 +345,7 @@ describe('code review', () => {
     summary: 'All checks pass; the slider works on phones.',
     issue: { number: 7, title: 'Jukebox is too loud', body: 'The volume is maxed out and nobody can work.' },
     diffPath: '/home/ceo/reviews/acme__app-108.diff',
+    diffError: null,
     diffCut: false,
   };
 
@@ -367,8 +368,9 @@ describe('code review', () => {
     expect(ceoJobPrompt(job, floor, { ...pr, diffCut: true })).toContain('cut to the first 400 KB');
   });
 
-  it('ends without a verdict when the office could not fetch the diff', () => {
-    expect(ceoJobPrompt(job, floor, { ...pr, diffPath: null })).toContain("The office could not fetch the PR's diff");
+  it('ends without a verdict when the office could not get the diff, and says why', () => {
+    const prompt = ceoJobPrompt(job, floor, { ...pr, diffPath: null, diffError: 'GitHub: too large; local clone: timed out after 180 s' });
+    expect(prompt).toContain("The office could not get the PR's diff (GitHub: too large; local clone: timed out after 180 s), so there is no file to read.");
   });
 
   it('has nothing to do once the PR is no longer awaiting a review', () => {
