@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clampTrimIdleMin, desksToTrim, formatBytes, freedMessage, idleSince, type DeskIdle } from './deskTrim.ts';
+import { clampTrimIdleMin, desksToTrim, formatBytes, freedMessage, idleSince, sessionsToKeep, TMP_KEEP_MS, type DeskIdle, type TmpAgent } from './deskTrim.ts';
 
 const MIN = 60_000;
 const NOW = 1_800_000_000_000;
@@ -65,5 +65,42 @@ describe('the setting and the message', () => {
   it('says how much was freed from how many desks', () => {
     expect(freedMessage(4.2 * 2 ** 30, 9)).toBe('🧹 Freed 4.2 GB from 9 idle desks');
     expect(freedMessage(300 * 2 ** 20, 1)).toBe('🧹 Freed 300 MB from 1 idle desk');
+  });
+
+  it('says how much of it was temporary files', () => {
+    expect(freedMessage(3 * 2 ** 30, 2, 2 ** 30)).toBe('🧹 Freed 3.0 GB from 2 idle desks (1.0 GB of it old temporary files)');
+    expect(freedMessage(2 ** 30, 1, 2 ** 30)).toBe('🧹 Freed 1.0 GB from 1 idle desk (all of it old temporary files)');
+  });
+});
+
+describe('sessionsToKeep', () => {
+  const HOUR = 60 * MIN;
+  const BOOT = NOW - 48 * HOUR;
+  const agent = (over: Partial<TmpAgent> = {}): TmpAgent => ({ status: 'done', task: 'issue', branch: 'swarm/issue-1-ada', sessionId: 's1', startedAt: NOW - 3 * HOUR, endedAt: NOW - 2 * HOUR, over: false, ...over });
+  const keep = (a: TmpAgent, recs: Parameters<typeof sessionsToKeep>[1] = [], boot = BOOT) => sessionsToKeep(a, recs, NOW, boot);
+
+  it('keeps a session the manager can still follow up on, for a day', () => {
+    expect(keep(agent())).toEqual(['s1']);
+    expect(keep(agent({ startedAt: NOW - 30 * HOUR, endedAt: NOW - TMP_KEEP_MS }))).toEqual([]);
+  });
+
+  it("lets go of a QA session's files, and those of work that's over", () => {
+    expect(keep(agent({ task: 'qa' }))).toEqual([]);
+    expect(keep(agent({ over: true }))).toEqual([]);
+    expect(keep(agent({ task: null, branch: null }))).toEqual([]);
+  });
+
+  it("keeps the session a PR's fix resumes, however old once the fix is on its way", () => {
+    const qa = agent({ task: 'qa', sessionId: 'qa' });
+    expect(keep(qa, [{ status: 'testing', devSessionId: 's1', devSessionAt: NOW - HOUR }])).toEqual(['s1']);
+    expect(keep(qa, [{ status: 'failed', devSessionId: 's1', devSessionAt: NOW - 25 * HOUR }])).toEqual([]);
+    expect(keep(qa, [{ status: 'fixing', devSessionId: 's1', devSessionAt: NOW - 25 * HOUR }])).toEqual(['s1']);
+  });
+
+  it('counts a session a restart cut off from the restart, and keeps one about to resume', () => {
+    const cut = agent({ status: 'stopped', startedAt: NOW - 30 * HOUR, endedAt: NOW - 40 * HOUR });
+    expect(keep(cut, [], NOW - HOUR)).toEqual(['s1']);
+    expect(keep(cut)).toEqual([]);
+    expect(keep(agent({ status: 'preparing', startedAt: NOW, endedAt: NOW - 40 * HOUR }))).toEqual(['s1']);
   });
 });

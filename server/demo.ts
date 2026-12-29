@@ -587,6 +587,9 @@ function fakeUsageReadings(cb: SessionCallbacks, n: number) {
   cb.usageReading?.({ type: 'seven_day', pct: grown(35), resetsAt: Date.now() + 3 * DAY_MS });
 }
 
+const usedTmp = new Set<string>(); // machines a session ran on since their temp folder was last emptied
+const demoTrash = new Map<string, number>(); // machine → bytes waiting to be "deleted"
+
 /** A made-up install and build of 300-900 MB freed, so the idle-desk setting and its phone message can be seen. */
 async function fakeTrim(stillIdle: () => boolean) {
   await new Promise((r) => setTimeout(r, 300));
@@ -812,9 +815,23 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
         deskRepo.set(dir, fullName);
         return dir;
       },
-      env: () => ({}),
+      env: (machine) => {
+        usedTmp.add(machine);
+        return {};
+      },
       release: async () => undefined,
       trimDesk: (_machine, _fullName, stillIdle) => fakeTrim(stillIdle),
+      clearTmp: async (machine, _keep, free) => {
+        if (!free()) return null;
+        if (!usedTmp.delete(machine)) return { moved: 0, skipped: [] };
+        demoTrash.set(machine, (demoTrash.get(machine) ?? 0) + Math.round((50 + Math.random() * 250) * 2 ** 20));
+        return { moved: 3, skipped: [] };
+      },
+      emptyTrash: async (machine) => {
+        const freed = demoTrash.get(machine) ?? 0;
+        demoTrash.delete(machine);
+        return { freed, left: 0 };
+      },
       sweep: async () => 0,
       remove: async () => ({ removed: true, patches: [] }),
       list: async () => [],

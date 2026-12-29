@@ -816,7 +816,7 @@ function SettingsTab() {
             onBlur={(e) => e.target.value !== '' && Number(e.target.value) !== settings.trimIdleDesksMin && set({ trimIdleDesksMin: Number(e.target.value) })}
           />
         </label>
-        <p className="muted small">A desk left idle this long loses its node_modules and build output to save disk space. Its next task installs them again.</p>
+        <p className="muted small">A desk left idle this long loses its node_modules and build output to save disk space. Its next task installs them again. Temporary files of finished sessions are removed whatever you set here; those of a session that may still be resumed stay for a day.</p>
         <div className="row">
           <button className="btn btn-small" onClick={() => set({ tutorialStep: 0 })}>
             🧭 Replay the tour

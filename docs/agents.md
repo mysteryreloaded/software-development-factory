@@ -43,6 +43,13 @@ A local machine lives in `<SWARM_HOME>/machines/<machine>/`, named after the sta
 | `work/<owner>__<repo>/` | the agent's worktree of that clone, where its feature branches (`swarm/issue-*`, `qa/pr-*`, PR branches) are checked out |
 | `tmp/` | its temporary folder (`TMP`, `TEMP` and `TMPDIR` in its sessions) |
 
+The office empties `tmp/` between sessions, so what finished sessions leave there doesn't pile up: a few seconds after a session ends, before the next one starts, when the office starts and every 15 minutes. It never does so while a session runs or a CLI is open at its prompt. What stays:
+
+- the scratch folder (`claude-*/<folder>/<session>/`) of a session the office can still resume, such as the builder's while its pull request is open, for **24 hours** after that session ended. Other files in `tmp/` stay with it only until the agent has done another task. Codex and OpenCode have no folder per session, so all their files count as such;
+- files you attached to a message (`tmp/attachments/`), for 7 days.
+
+Links are removed, never followed. The files are moved to the machine's `trash/` first and deleted in the background; something still locked is tried again later. This happens whatever **Free idle desks after** says (that setting is about `node_modules` and build output). The freed space is in the office's log and in the phone's "Freed … from … idle desks" message, which temporary files alone only trigger from 1 GB.
+
 Because every machine has its own clone, agents no longer queue behind one shared repository lock, and a branch checked out by one agent never blocks another. The floor's own checkout (your project folder, or the office's clone) is left to you, the CEO's reading and the preview monitor.
 
 Removing an agent removes its machine; uncommitted or unpushed work is saved to `<SWARM_HOME>/leftovers/` first. The office's sweeps delete finished branches in each machine's clone, and machines whose agents are gone.

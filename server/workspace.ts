@@ -1,3 +1,4 @@
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { HOME_DIR, WORKSPACE_ROOT } from './config.ts';
@@ -921,6 +922,167 @@ export function prepareMachineDesk(machine: string, fullName: string, base: Desk
 /** trimDesk for an agent's worktree on its machine. */
 export function trimMachineDesk(machine: string, fullName: string, stillIdle: () => boolean = () => true): Promise<DeskTrim | null> {
   return trimWorktree(machineDesk(machine, fullName), path.join(machineDir(machine), 'trash'), repoFolder(fullName), machineLock(machine, fullName), stillIdle);
+}
+
+// ---------- a machine's temp folder ----------
+
+/** What stays in a machine's temp folder when it's emptied between sessions. */
+export interface TmpKeep {
+  /** Sessions that can still be resumed: their scratch folders stay. */
+  sessions: string[];
+  /** Files outside a session's scratch folder stay too: the machine's last session can still be resumed. */
+  loose: boolean;
+  /** Files the manager attached since then stay. */
+  attachmentsSince: number;
+}
+
+export interface TmpCleared {
+  /** How many files and folders were moved out, to be deleted by emptyMachineTrash. */
+  moved: number;
+  /** What was locked (tmp-relative): left for the next time. */
+  skipped: string[];
+}
+
+/** Claude Code's folder in the temp folder: claude-<uid>/<working directory>/<session id>/ ("claude" on Windows). */
+const CLAUDE_TMP = /^claude(-\d+)?$/;
+const SESSION_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const TMP_BIN = /^tmp-/;
+
+/**
+ * Move what finished sessions left in a machine's temp folder to its trash. `free` and `keep` are asked again in the same
+ * tick as the renames (hence the sync calls), so a session the office starts meanwhile never has a file moved from under it. Links are moved as links. Each entry goes in one rename; a locked one is skipped, never half-moved.
+ * Returns null when there's no temp folder or the machine isn't free.
+ */
+export function clearMachineTmp(machine: string, keep: () => TmpKeep, free: () => boolean): Promise<TmpCleared | null> {
+  return withRepoLock(`machine:${machine}:tmp`, async () => {
+    const tmp = machineTmp(machine);
+    if (!free() || !(await fs.lstat(tmp).catch(() => null))?.isDirectory()) return null;
+    const list = (rel: string) => fs.readdir(path.join(tmp, rel), { withFileTypes: true }).catch(() => []);
+    const found: { rel: string; kind: 'session' | 'loose' | 'attachment' }[] = [];
+    const parents: string[] = []; // Claude's own folders, removed once they're empty
+    for (const e of await list('')) {
+      if (e.name === 'attachments' && e.isDirectory()) {
+        for (const f of await list(e.name)) found.push({ rel: path.join(e.name, f.name), kind: 'attachment' });
+      } else if (CLAUDE_TMP.test(e.name) && e.isDirectory()) {
+        for (const cwd of await list(e.name)) {
+          const dir = path.join(e.name, cwd.name);
+          if (!cwd.isDirectory()) {
+            found.push({ rel: dir, kind: 'loose' });
+            continue;
+          }
+          for (const s of await list(dir)) found.push({ rel: path.join(dir, s.name), kind: SESSION_ID.test(s.name) ? 'session' : 'loose' });
+          parents.push(dir);
+        }
+        parents.push(e.name);
+      } else found.push({ rel: e.name, kind: 'loose' });
+    }
+    const out: TmpCleared = { moved: 0, skipped: [] };
+    let bin = '';
+    let stays = keep();
+    for (const [i, f] of found.entries()) {
+      if (i % 100 === 99) {
+        await new Promise((r) => setImmediate(r));
+        stays = keep();
+      }
+      if (!free()) return out;
+      if (f.kind === 'session' ? stays.sessions.includes(path.basename(f.rel)) : f.kind === 'loose' && stays.loose) continue;
+      const from = path.join(tmp, f.rel);
+      try {
+        if (f.kind === 'attachment') {
+          const s = lstatSync(from);
+          if (Math.max(s.mtimeMs, s.ctimeMs) >= stays.attachmentsSince) continue; // a copy can keep the original's mtime
+        }
+        if (!bin) {
+          const trash = path.join(machineDir(machine), 'trash');
+          mkdirSync(trash, { recursive: true });
+          bin = mkdtempSync(path.join(trash, 'tmp-'));
+        }
+        moveOut(from, path.join(bin, String(i)));
+        out.moved++;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') out.skipped.push(f.rel);
+      }
+    }
+    for (const p of parents) {
+      if (!free()) break;
+      try {
+        rmdirSync(path.join(tmp, p));
+      } catch {
+        // something in it stays
+      }
+    }
+    return out;
+  });
+}
+
+function moveOut(from: string, to: string) {
+  try {
+    renameSync(from, to);
+  } catch (err) {
+    // Moving a folder needs write permission on it, which package caches take away.
+    if ((err as NodeJS.ErrnoException).code !== 'EACCES' || !lstatSync(from).isDirectory()) throw err;
+    chmodSync(from, 0o700);
+    renameSync(from, to);
+  }
+}
+
+/** Delete what clearMachineTmp moved out, also what an earlier office didn't get to. left: bytes still locked, for the next time. */
+export function emptyMachineTrash(machine: string): Promise<{ freed: number; left: number }> {
+  return withRepoLock(`machine:${machine}:trash`, async () => {
+    const trash = path.join(machineDir(machine), 'trash');
+    const out = { freed: 0, left: 0 };
+    for (const e of await fs.readdir(trash, { withFileTypes: true }).catch(() => [])) {
+      if (!TMP_BIN.test(e.name) || !e.isDirectory()) continue;
+      const r = await deleteTree(path.join(trash, e.name));
+      out.freed += r.freed;
+      out.left += r.left;
+    }
+    return out;
+  });
+}
+
+/**
+ * Delete a folder one file at a time, counting what that freed: slower than fs.rm, which asks for a folder's every file
+ * at once and keeps all other file access waiting behind them. Never follows links, and goes on past what it can't delete.
+ */
+async function deleteTree(dir: string): Promise<{ freed: number; left: number }> {
+  let freed = 0;
+  // Again while it helps: a folder read while files leave it can miss some.
+  for (let first = true; ; first = false) {
+    let left = 0;
+    let gone = 0;
+    try {
+      if (first) await fs.chmod(dir, 0o700).catch(() => undefined); // read-only package caches
+      for await (const e of await fs.opendir(dir)) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) {
+          const r = await deleteTree(p);
+          freed += r.freed;
+          left += r.left;
+          if (!(await fs.lstat(p).catch(() => null))) gone++;
+          continue;
+        }
+        const s = await fs.lstat(p).catch(() => null);
+        const size = s?.isFile() && s.nlink <= 1 ? s.size : 0; // a file with another hard link frees nothing
+        try {
+          // Windows refuses to delete read-only files.
+          await fs.unlink(p).catch(async (err) => {
+            if (process.platform !== 'win32' || !s?.isFile()) throw err;
+            await fs.chmod(p, 0o600);
+            await fs.unlink(p);
+          });
+          freed += size;
+          gone++;
+        } catch {
+          left += size;
+        }
+      }
+      await fs.rmdir(dir);
+      return { freed, left: 0 };
+    } catch {
+      if (!gone) return { freed, left };
+    }
+  }
 }
 
 /**
