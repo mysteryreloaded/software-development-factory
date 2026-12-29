@@ -595,6 +595,23 @@ async function fakeTrim(stillIdle: () => boolean) {
 }
 
 /** The demo's fake world; `scale` (--floors / --agents) makes it the big company instead of the usual two floors. */
+/** A made-up diff for a fake PR, the same whether "GitHub" or the "local clone" gives it. */
+function fakeDiff(fullName: string, number: number): string {
+  const pr = repos.get(fullName)?.pulls.find((p) => p.number === number);
+  if (!pr) throw new Error(`Unknown PR #${number}`);
+  return [
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@ -1,3 +1,5 @@',
+    `+  // ${pr.title}`,
+    '+  export const change = "demo";',
+    '--- a/src/app.test.ts',
+    '+++ b/src/app.test.ts',
+    '@@ -1,2 +1,4 @@',
+    '+  it("keeps the demo behaviour", () => { expect(change).toBe("demo"); });',
+  ].join('\n');
+}
+
 export function createDemoBackend(scale: DemoScale | null = null): Backend {
   if (scale) seedBigCompany(scale.floors);
   restoreNumbers();
@@ -769,21 +786,8 @@ export function createDemoBackend(scale: DemoScale | null = null): Backend {
       return { title: i?.title ?? `Issue #${number}`, body: i?.body ?? '', createdAt: i?.createdAt };
     },
     commentPull: async (fullName, number) => `https://github.com/${fullName}/pull/${number}#issuecomment-${Date.now()}`,
-    prDiff: async (fullName, number) => {
-      const pr = repos.get(fullName)?.pulls.find((p) => p.number === number);
-      if (!pr) throw new Error(`Unknown PR #${number}`);
-      return [
-        '--- a/src/app.ts',
-        '+++ b/src/app.ts',
-        '@@ -1,3 +1,5 @@',
-        `+  // ${pr.title}`,
-        '+  export const change = "demo";',
-        '--- a/src/app.test.ts',
-        '+++ b/src/app.test.ts',
-        '@@ -1,2 +1,4 @@',
-        '+  it("keeps the demo behaviour", () => { expect(change).toBe("demo"); });',
-      ].join('\n');
-    },
+    prDiff: async (fullName, number) => fakeDiff(fullName, number),
+    localPrDiff: async (fullName, _branch, number) => fakeDiff(fullName, number),
     uploadEvidence: async (fullName, filePath) => `https://github.com/${fullName}/raw/swarm-qa-evidence/${filePath}`,
     ensureClone: async () => new Promise((r) => setTimeout(r, 400)),
     syncMain: async (fullName, _branch, { touch }) => {

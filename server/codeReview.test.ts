@@ -1,5 +1,7 @@
+import fs from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import type { AgentCli } from '../shared/types.ts';
+import { ceoJobPrompt, type CeoJob, type CodeReviewPr } from './ceo.ts';
 import { createDemoBackend } from './demo.ts';
 import { Swarm } from './swarm.ts';
 
@@ -261,5 +263,63 @@ describe('a fix for a PR whose dev runs a custom provider', () => {
 
   it('resumes the session when the dev\'s custom provider is the one that made it', async () => {
     expect(await fixIn('local-qwen')).toEqual([{ cli: 'local-qwen', resumeSessionId: 'demo-old-session' }]);
+  });
+});
+
+// GitHub refuses a diff of more than 300 files: the office then builds it from the floor's clone. (issue #128)
+describe("the diff for the CEO's review", () => {
+  type DiffInternals = {
+    state: { repos: Array<{ id: string; ceoReview: boolean; defaultBranch: string }>; qa: Array<Record<string, unknown>>; messages: Array<{ text: string }> };
+    codeReviewPr(job: CeoJob): Promise<CodeReviewPr | null>;
+    endCodeReview(job: CeoJob): void;
+    ceo(): { name: string };
+  };
+  const tooLarge = () =>
+    Promise.reject(new Error('gh pr diff 4 failed: could not find pull request diff: HTTP 406: the diff exceeded the maximum number of files (300)\nPullRequest.diff too_large'));
+
+  async function review(github: () => Promise<string>, local: () => Promise<string>) {
+    const localCalls: unknown[][] = [];
+    const backend = createDemoBackend();
+    backend.prDiff = github;
+    backend.localPrDiff = (...args) => {
+      localCalls.push(args);
+      return local();
+    };
+    backend.prDetails = async () => ({ title: 'Pictures', url: 'https://github.com/x/pull/4', state: 'OPEN', closesIssues: [] }) as unknown as Awaited<ReturnType<typeof backend.prDetails>>;
+    const swarm = new Swarm(backend);
+    await swarm.connectRepo('demo-co/pixel-todo');
+    const internals = swarm as unknown as DiffInternals;
+    internals.ceo = () => ({ name: 'Dule' }); // they only join when the office starts
+    const repo = internals.state.repos[0];
+    repo.ceoReview = true;
+    internals.state.qa.push({ repoId: repo.id, prNumber: 4, status: 'passed', issueNumber: null, passedSha: 'head1', ceoApprovedSha: null, summary: null });
+    const job: CeoJob = { kind: 'code-review', repoId: repo.id, prNumber: 4, at: 0 };
+    const pr = await internals.codeReviewPr(job);
+    const prompt = ceoJobPrompt(job, { floor: 1, fullName: 'demo-co/pixel-todo', clone: '/c', mission: '', backlog: 0 }, pr);
+    internals.endCodeReview(job);
+    return { pr: pr!, prompt, localCalls, defaultBranch: repo.defaultBranch, message: internals.state.messages.map((m) => m.text).find((t) => t.includes('without a verdict')) };
+  }
+
+  it("uses GitHub's diff when it gives one, without touching the clone", async () => {
+    const { pr, localCalls, message } = await review(async () => 'from github', async () => 'from the clone');
+    expect(await fs.readFile(pr.diffPath!, 'utf8')).toBe('from github');
+    expect(localCalls).toEqual([]);
+    expect(message).toContain('without a verdict. Merge it yourself');
+  });
+
+  it("builds it from the floor's clone when GitHub refuses", async () => {
+    const { pr, prompt, localCalls, defaultBranch } = await review(tooLarge, async () => 'from the clone');
+    expect(await fs.readFile(pr.diffPath!, 'utf8')).toBe('from the clone');
+    expect(localCalls).toEqual([['demo-co/pixel-todo', defaultBranch, 4]]);
+    expect(prompt).toContain(`The PR's diff is at ${pr.diffPath}.`);
+  });
+
+  it('says why, in one line, when both ways fail', async () => {
+    const { pr, prompt, message } = await review(tooLarge, () => Promise.reject(new Error("git fetch --quiet --no-tags failed: fatal: unable to access 'https://me:s3cret@github.com/x/': no route\n    at stack")));
+    const why = "GitHub: could not find pull request diff: HTTP 406: the diff exceeded the maximum number of files (300); local clone: fatal: unable to access 'https://github.com/x/': no route";
+    expect(pr).toMatchObject({ diffPath: null, diffError: why });
+    expect(prompt).toContain(`(${why})`);
+    expect(message).toContain(`(${why})`);
+    expect(message).not.toContain('\n');
   });
 });

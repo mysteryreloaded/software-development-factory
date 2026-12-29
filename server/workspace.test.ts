@@ -46,7 +46,8 @@ process.env.GIT_CONFIG_GLOBAL = gitConfig;
 
 const { git } = await import('./exec.ts');
 const { HOME_DIR, WORKSPACE_ROOT } = await import('./config.ts');
-const { branchHolder, deskDir, fileList, leftoversInDesk, listMachines, machineDesk, mainDir, overwrittenPaths, parseWorktrees, planSweep, porcelainPaths, prepareDesk, prepareMachineDesk, removeDesk, removeMachine, setLocalPath, sweepDesks, sweepMachine, syncMain: sync, trimDesk } =
+const { MAX_PR_DIFF } = await import('./github.ts');
+const { branchHolder, deskDir, fileList, leftoversInDesk, listMachines, localPrDiff, machineDesk, mainDir, overwrittenPaths, parseWorktrees, planSweep, porcelainPaths, prepareDesk, prepareMachineDesk, removeDesk, removeMachine, setLocalPath, sweepDesks, sweepMachine, syncMain: sync, trimDesk } =
   await import('./workspace.ts');
 // Most tests only care about the status line.
 const syncMain = async (...args: Parameters<typeof sync>) => (await sync(...args))?.status ?? null;
@@ -1009,5 +1010,77 @@ describe("agents' machines", { timeout: 60_000 }, () => {
     expect(await fs.readFile(gone.patches[0], 'utf8')).toContain('unpushed.txt');
     expect(await isDir(path.dirname(path.dirname(desk)))).toBe(false);
     expect(await removeMachine('ada00005')).toEqual({ removed: true, patches: [] });
+  });
+});
+
+describe('localPrDiff', { timeout: 60_000 }, () => {
+  const png = (seed: number) => Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, seed]);
+
+  /** A PR (#5, only a refs/pull ref on origin, as from a fork) made by `change`, then a newer commit on main. */
+  async function makePr(change: (dir: string) => Promise<void>) {
+    const r = await makeRepos([], true);
+    await fs.writeFile(path.join(r.upstream, 'old.png'), png(1));
+    await fs.writeFile(path.join(r.upstream, 'gone.png'), png(2));
+    await git(['add', '-A'], { cwd: r.upstream });
+    await git(['commit', '-q', '-m', 'pictures'], { cwd: r.upstream });
+    await git(['push', '-q', 'origin', 'main'], { cwd: r.upstream });
+    await git(['checkout', '-q', '-b', 'feature'], { cwd: r.upstream });
+    await change(r.upstream);
+    await git(['add', '-A'], { cwd: r.upstream });
+    await git(['commit', '-q', '-m', 'the PR'], { cwd: r.upstream });
+    await git(['push', '-q', 'origin', 'HEAD:refs/pull/5/head'], { cwd: r.upstream });
+    await git(['checkout', '-q', 'main'], { cwd: r.upstream });
+    await pushUpstream(r, 1, 'landed-later.txt');
+    return r;
+  }
+
+  it("holds the PR's text changes and only the names of its pictures, not what landed on main since", async () => {
+    const r = await makePr(async (dir) => {
+      await fs.writeFile(path.join(dir, 'README.md'), '# Test\nA new line\n');
+      await fs.writeFile(path.join(dir, 'old.png'), png(9));
+      await fs.rm(path.join(dir, 'gone.png'));
+      for (let i = 0; i < 320; i++) await fs.writeFile(path.join(dir, `new-${i}.png`), Buffer.from([0x89, 0, 1, i >> 8, i & 255]));
+    });
+    const diff = await localPrDiff(r.fullName, 'main', 5);
+    expect(diff).toContain('+A new line');
+    expect(diff).toMatch(/diff --git a\/old\.png b\/old\.png\nindex .*\nBinary file changed/);
+    expect(diff).toMatch(/diff --git a\/gone\.png b\/gone\.png\ndeleted file mode .*\nindex .*\nBinary file deleted/);
+    expect(diff.match(/^Binary file added/gm)).toHaveLength(320);
+    expect(diff).toContain('b/new-319.png');
+    expect(diff).not.toContain('landed-later');
+  });
+
+  it("leaves the manager's folder as it was", async () => {
+    const r = await makePr((dir) => fs.writeFile(path.join(dir, 'README.md'), '# Changed by the PR\n'));
+    await git(['checkout', '-q', '-b', 'mine'], { cwd: r.dir });
+    await commitFile(r.dir, 'mine.txt', 'committed\n');
+    await fs.writeFile(path.join(r.dir, 'mine.txt'), 'staged\n');
+    await git(['add', 'mine.txt'], { cwd: r.dir });
+    await fs.writeFile(path.join(r.dir, 'mine.txt'), 'not staged\n');
+    await fs.writeFile(path.join(r.dir, 'untracked.txt'), 'new\n');
+    await fs.writeFile(path.join(r.dir, '.git', 'FETCH_HEAD'), 'as it was\n');
+    const state = async () => ({
+      status: await git(['status', '--porcelain=v2', '--branch'], { cwd: r.dir }),
+      branches: await git(['for-each-ref', 'refs/heads', 'refs/tags', 'refs/cubefarm'], { cwd: r.dir }),
+      index: (await fs.readFile(path.join(r.dir, '.git', 'index'))).toString('hex'),
+      fetchHead: await fs.readFile(path.join(r.dir, '.git', 'FETCH_HEAD'), 'utf8'),
+      work: await fs.readFile(path.join(r.dir, 'mine.txt'), 'utf8'),
+    });
+    const before = await state();
+    expect(await localPrDiff(r.fullName, 'main', 5)).toContain('+# Changed by the PR');
+    expect(await state()).toEqual(before);
+  });
+
+  it('cuts a diff over the cap to exactly the cap', async () => {
+    const r = await makePr((dir) => fs.writeFile(path.join(dir, 'big.txt'), 'a line of text\n'.repeat(60_000)));
+    const diff = await localPrDiff(r.fullName, 'main', 5);
+    expect(diff).toHaveLength(MAX_PR_DIFF);
+    expect(diff.startsWith('diff --git a/big.txt b/big.txt')).toBe(true);
+  });
+
+  it('fails when there is no such PR or no clone', async () => {
+    const r = await makeRepos();
+    await expect(localPrDiff(r.fullName, 'main', 99)).rejects.toThrow('refs/pull/99/head');
+    await expect(localPrDiff('sync-test/nothing-here', 'main', 1)).rejects.toThrow('no local clone yet');
   });
 });

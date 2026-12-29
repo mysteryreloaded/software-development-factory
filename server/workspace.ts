@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { HOME_DIR, WORKSPACE_ROOT } from './config.ts';
 import { findBun } from './deps.ts';
 import { type CommandError, gh, git, run } from './exec.ts';
+import { MAX_PR_DIFF, reviewDiff } from './github.ts';
 
 // Layout on disk:
 //   <your projects folder>/<repo>                    the floor's main checkout: your own folder, only fetched and fast-forwarded (syncMain)
@@ -205,6 +207,46 @@ export async function syncMain(fullName: string, defaultBranch: string, opts: { 
     console.warn(`npm install in ${dir} failed:`, (err as Error).message);
     return { ...sync, status: `${sync.status} · npm install failed` };
   }
+}
+
+/**
+ * A PR's diff built from the floor's main checkout, for when GitHub won't give it: from the merge base with the
+ * default branch to the PR's head, as GitHub does. Only fetches and reads: the folder can be the manager's own.
+ */
+export function localPrDiff(fullName: string, defaultBranch: string, number: number): Promise<string> {
+  return withRepoLock(fullName, async () => {
+    const dir = mainDir(fullName);
+    if (!(await exists(path.join(dir, '.git')))) throw new Error(`${fullName} has no local clone yet`);
+    const g = (args: string[], timeoutMs?: number) => git(args, { cwd: dir, timeoutMs });
+    // Refs of our own, gone afterwards: FETCH_HEAD and origin/* can change under us when the manager fetches.
+    const baseRef = `refs/cubefarm/review-${number}/base`;
+    const headRef = `refs/cubefarm/review-${number}/head`;
+    const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'cubefarm-diff-'));
+    try {
+      await g(
+        ['fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', 'origin', `+refs/heads/${defaultBranch}:${baseRef}`, `+refs/pull/${number}/head:${headRef}`],
+        180_000,
+      );
+      const base = await g(['rev-parse', '--verify', `${baseRef}^{commit}`]);
+      const head = await g(['rev-parse', '--verify', `${headRef}^{commit}`]);
+      // To a file, not stdout: a huge diff would overflow exec's buffer, and only its start is needed. The flags undo
+      // what the manager's git config may change (colours, prefixes, external diff tools).
+      const file = path.join(tmp, 'pr.diff');
+      const flags = ['--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', '--submodule=short', '--src-prefix=a/', '--dst-prefix=b/'];
+      await g(['-c', 'core.quotePath=false', 'diff', ...flags, `--output=${file}`, `${base}...${head}`]);
+      const handle = await fs.open(file);
+      try {
+        const buffer = Buffer.alloc(Math.min((await handle.stat()).size, MAX_PR_DIFF * 8)); // characters take up to 4 bytes, and reviewDiff shortens some lines
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+        return reviewDiff(buffer.toString('utf8', 0, bytesRead));
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      for (const ref of [baseRef, headRef]) await g(['update-ref', '-d', ref]).catch(() => undefined);
+      await removeDir(tmp).catch(() => undefined);
+    }
+  });
 }
 
 // ---------- your projects folder ----------

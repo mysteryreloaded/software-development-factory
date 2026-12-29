@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkRunOf, jobNeverStarted, readTwice } from './github.ts';
+import { checkRunOf, jobNeverStarted, MAX_PR_DIFF, readTwice, reviewDiff } from './github.ts';
 
 describe('readTwice', () => {
   it('tries a failed read once more', async () => {
@@ -79,5 +79,35 @@ describe('jobNeverStarted', () => {
 
   it('is not never-started for a job that actually ran and failed', () => {
     expect(jobNeverStarted(ranJob, ranAnnotations)).toBe(false);
+  });
+});
+
+describe('reviewDiff', () => {
+  const text = ['diff --git a/a.ts b/a.ts', 'index 1..2 100644', '--- a/a.ts', '+++ b/a.ts', '@@ -1 +1 @@', '-GIT binary patch', '+Binary files a and b differ'];
+
+  it('leaves text changes as they are', () => {
+    expect(reviewDiff(text.join('\n'))).toBe(text.join('\n'));
+  });
+
+  it("names binary files and says what happened to them, without a binary patch's contents", () => {
+    const added = ['diff --git a/x.png b/x.png', 'new file mode 100644', 'index 0..1'];
+    const deleted = ['diff --git a/y.png b/y.png', 'deleted file mode 100644', 'index 1..0'];
+    const changed = ['diff --git a/z.png b/z.png', 'index 1..2 100644'];
+    const diff = [
+      ...added, 'GIT binary patch', 'literal 5', 'McmZQzU|?imU|', '', 'literal 0', 'HcmV?d00001', '',
+      ...deleted, 'Binary files a/y.png and /dev/null differ',
+      ...changed, 'Binary files a/z.png and b/z.png differ',
+      ...text,
+    ];
+    expect(reviewDiff(diff.join('\n')).split('\n')).toEqual([
+      ...added, 'Binary file added (contents not shown)',
+      ...deleted, 'Binary file deleted (contents not shown)',
+      ...changed, 'Binary file changed (contents not shown)',
+      ...text,
+    ]);
+  });
+
+  it('cuts at the cap', () => {
+    expect(reviewDiff('+x\n'.repeat(MAX_PR_DIFF))).toHaveLength(MAX_PR_DIFF);
   });
 });

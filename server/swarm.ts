@@ -361,6 +361,8 @@ const OPS_TICK_MS = 30_000;
 // How often the watchdog looks for stuck work (watchdog.ts).
 const WATCHDOG_MS = 60_000;
 const oneLine = (err: unknown) => (err instanceof Error ? err.message : String(err)).split(/\r?\n/)[0].slice(0, 200);
+/** oneLine without the command it came from or a login in a URL: short enough for the phone. */
+const shortReason = (err: unknown) => oneLine(err).replace(/^(?:gh|git) .*? failed: /, '').replace(/:\/\/[^/@\s]+@/g, '://');
 
 // The latest browser screenshot per agent is kept on disk so monitors survive a server restart.
 const SCREENS_DIR = path.join(HOME_DIR, 'screens');
@@ -4577,15 +4579,18 @@ export class Swarm {
     }
     let diffPath: string | null = null;
     let diffCut = false;
+    delete job.diffError; // a job that was interrupted runs again
     try {
-      const diff = await this.backend.prDiff(repo.fullName, rec.prNumber);
+      const diff = await this.reviewDiff(repo, rec.prNumber);
       diffCut = diff.length >= MAX_PR_DIFF;
       const [owner, name] = repo.fullName.split('/');
-      diffPath = path.join(CEO_DIR, 'reviews', `${owner}__${name}-${rec.prNumber}.diff`);
-      await fs.mkdir(path.dirname(diffPath), { recursive: true });
-      await fs.writeFile(diffPath, diff);
+      const file = path.join(CEO_DIR, 'reviews', `${owner}__${name}-${rec.prNumber}.diff`);
+      await fs.mkdir(path.dirname(file), { recursive: true });
+      await fs.writeFile(file, diff);
+      diffPath = file;
     } catch (err) {
-      console.warn(`could not write the diff of ${repo.fullName}#${rec.prNumber} for the CEO's review: ${oneLine(err)}`);
+      job.diffError = (err as Error).message.split(/\r?\n/)[0];
+      console.warn(`no diff of ${repo.fullName}#${rec.prNumber} for the CEO's review: ${job.diffError}`);
     }
     return {
       number: rec.prNumber,
@@ -4595,8 +4600,21 @@ export class Swarm {
       summary: rec.summary,
       issue,
       diffPath,
+      diffError: job.diffError ?? null,
       diffCut,
     };
+  }
+
+  /** A PR's diff from GitHub, or from the floor's clone when GitHub won't give it. Fails with both reasons, in one line. */
+  private async reviewDiff(repo: PersistedRepo, pr: number): Promise<string> {
+    try {
+      return await this.backend.prDiff(repo.fullName, pr);
+    } catch (refused) {
+      console.log(`GitHub gave no diff of ${repo.fullName}#${pr} (${shortReason(refused)}); building it from the local clone`);
+      return this.backend.localPrDiff(repo.fullName, repo.defaultBranch, pr).catch((err) => {
+        throw new Error(`GitHub: ${shortReason(refused)}; local clone: ${shortReason(err)}`);
+      });
+    }
   }
 
   /**
@@ -4650,7 +4668,8 @@ export class Swarm {
     const rec = this.reviewRecord(job);
     if (!rec) return; // decided already, or no longer passed
     const repo = this.state.repos.find((r) => r.id === rec.repoId);
-    if (repo) this.postMessage('office', `⚠️ ${this.ceo().name} ended the code review of PR #${rec.prNumber} on ${repo.fullName} without a verdict. Merge it yourself, or switch CEO review off.`);
+    const why = job.diffError ? ` The office could not get its diff (${job.diffError}).` : '';
+    if (repo) this.postMessage('office', `⚠️ ${this.ceo().name} ended the code review of PR #${rec.prNumber} on ${repo.fullName} without a verdict.${why} Merge it yourself, or switch CEO review off.`);
   }
 
   // ---------- idle desks ----------

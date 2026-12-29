@@ -21,6 +21,7 @@ export interface CeoJob {
   repoId?: string; // onboard / plan / triage / code-review
   prNumber?: number; // triage: the stuck pull request; code-review: the one that passed QA
   text?: string; // chat: the manager's message(s)
+  diffError?: string; // code-review: why the office had no diff for the CEO
   at: number;
 }
 
@@ -319,7 +320,8 @@ export interface CodeReviewPr {
   passedSha: string; // the head commit QA signed off on
   summary: string | null;
   issue: { number: number; title: string; body: string } | null; // the issue the PR closes; null: none
-  diffPath: string | null; // null: the office could not fetch the diff
+  diffPath: string | null; // null: the office could not get the diff
+  diffError: string | null; // why not, in one line
   diffCut: boolean; // the diff is longer than the cap, so the file is its first part only
 }
 
@@ -367,7 +369,7 @@ export function ceoJobPrompt(job: CeoJob, floor: { floor: number; fullName: stri
         r.issue ? `Its issue #${r.issue.number} "${r.issue.title}":\n"""${r.issue.body}"""` : 'No linked issue.',
         r.diffPath
           ? `The PR's diff is at ${r.diffPath}${r.diffCut ? ` (the diff is longer, so it is cut to the first ${Math.round(MAX_PR_DIFF / 1000)} KB)` : ''}.`
-          : "The office could not fetch the PR's diff, so there is no file to read. End the job without a verdict; the office tells the manager.",
+          : `The office could not get the PR's diff${r.diffError ? ` (${r.diffError})` : ''}, so there is no file to read. End the job without a verdict; the office tells the manager.`,
         'Review it for correctness, scope against its issue, tests for new behaviour, and anything that could break the project.',
         `Then call exactly one of approve_pull or request_changes with floor ${floor.floor} and pr ${r.number}. request_changes' note tells the developer exactly what to change.`,
         'Your final message: one or two sentences.',
